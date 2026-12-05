@@ -18,6 +18,7 @@ use bdk_testenv::{
 use core::time::Duration;
 use electrum_client::ElectrumApi;
 use std::collections::{BTreeSet, HashSet};
+use std::io::{BufRead, BufReader, Write};
 use std::str::FromStr;
 
 // Batch size for `sync_with_electrum`.
@@ -1008,13 +1009,34 @@ fn test_check_fee_calculation() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Starts a "server" that answers `server.version` and then closes the connection.
+fn spawn_handshake_only_server() -> anyhow::Result<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("tcp://{}", listener.local_addr()?);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).is_err() {
+                continue;
+            }
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let response = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": ["test", "1.4"],
+            });
+            let _ = writeln!(&stream, "{response}");
+        }
+    });
+    Ok(url)
+}
+
 /// Syncing outpoints must report network errors instead of silently skipping the outpoint.
 #[test]
 fn test_sync_outpoints_propagates_connection_error() -> anyhow::Result<()> {
-    // A "server" that accepts connections and closes them immediately.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let url = format!("tcp://{}", listener.local_addr()?);
-    std::thread::spawn(move || listener.incoming().for_each(drop));
+    let url = spawn_handshake_only_server()?;
 
     let config = electrum_client::ConfigBuilder::new().retry(0).build();
     let client = BdkElectrumClient::new(electrum_client::Client::from_config(&url, config)?);
@@ -1033,13 +1055,11 @@ fn test_sync_outpoints_propagates_connection_error() -> anyhow::Result<()> {
 
 /// A `batch_size` of 0 must not make `sync` or `full_scan` skip their scripts.
 ///
-/// The server drops every connection, so a scan that actually requests something returns an error.
-/// If no request is made, the scan returns an empty `Ok`.
+/// The server drops every connection after the handshake, so a scan that actually requests
+/// something returns an error. If no request is made, the scan returns an empty `Ok`.
 #[test]
 fn test_zero_batch_size() -> anyhow::Result<()> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let url = format!("tcp://{}", listener.local_addr()?);
-    std::thread::spawn(move || listener.incoming().for_each(drop));
+    let url = spawn_handshake_only_server()?;
 
     let config = electrum_client::ConfigBuilder::new().retry(0).build();
     let client = BdkElectrumClient::new(electrum_client::Client::from_config(&url, config)?);
